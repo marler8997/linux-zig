@@ -335,6 +335,19 @@ test "a duplicated fd isn't inherited across exec" {
     try std.testing.expectEqual(@as(usize, std.os.linux.FD_CLOEXEC), rc & std.os.linux.FD_CLOEXEC);
 }
 
+test "dup at or above a minimum fd" {
+    const memfd = testMemfd(.{});
+    defer linux.close(.memfd, memfd);
+    const high = testFd(linux.dup(memfd, .{ .min = 100 }));
+    defer linux.close(.memfd, high);
+    try std.testing.expect(high >= 100);
+    try std.testing.expect(testIsCloexec(high));
+    const inheritable = testFd(linux.dup(memfd, .{ .cloexec = false, .min = 100 }));
+    defer linux.close(.memfd, inheritable);
+    try std.testing.expect(inheritable > high);
+    try std.testing.expect(!testIsCloexec(inheritable));
+}
+
 test "dup2 leaves the target inheritable" {
     const memfd = testMemfd(.{});
     defer linux.close(.memfd, memfd);
@@ -347,6 +360,15 @@ test "dup2 leaves the target inheritable" {
     defer linux.close(.memfd, other);
     try expectSuccess(linux.dup2(memfd, other));
     try std.testing.expect(!testIsCloexec(other));
+}
+
+test "setCloexec undoes dup2 onto the same fd" {
+    const memfd = testMemfd(.{});
+    defer linux.close(.memfd, memfd);
+    try expectSuccess(linux.dup2(memfd, memfd));
+    try std.testing.expect(!testIsCloexec(memfd));
+    linux.setCloexec(memfd);
+    try std.testing.expect(testIsCloexec(memfd));
 }
 
 test "seals on a memfd" {
@@ -1016,7 +1038,7 @@ test "write through an FdWriter" {
     const pipe = testFds(linux.pipe2(.{}));
     defer linux.close(.pipe, pipe[0]);
     var buffer: [16]u8 = undefined;
-    var writer: linux.FdWriter = .init(pipe[1], &buffer);
+    var writer: linux.FdWriter = .init(pipe[1], &buffer, .{ .drain = .writev });
     try writer.interface.print("{d}-{s}-", .{ 42, "abc" });
     try writer.interface.splatByteAll('x', 100);
     try writer.interface.flush();
@@ -1037,7 +1059,41 @@ test "write through an FdWriter" {
     const closed_reader = testFds(linux.pipe2(.{}));
     linux.close(.pipe, closed_reader[0]);
     defer linux.close(.pipe, closed_reader[1]);
-    var failing: linux.FdWriter = .init(closed_reader[1], &buffer);
+    var failing: linux.FdWriter = .init(closed_reader[1], &buffer, .{ .drain = .writev });
+    try failing.interface.writeAll("data");
+    try std.testing.expectError(error.WriteFailed, failing.interface.flush());
+    try std.testing.expectEqual(std.os.linux.E.PIPE, failing.errno);
+}
+
+test "write through an FdWriter on a socket" {
+    const pair = testFds(linux.socketpair(.stream, .{}));
+    defer linux.close(.socket, pair[0]);
+    var buffer: [16]u8 = undefined;
+    var writer: linux.FdWriter = .init(pair[1], &buffer, .{ .drain = .sendmsg });
+    try writer.interface.print("{d}-{s}-", .{ 42, "abc" });
+    try writer.interface.splatByteAll('x', 100);
+    try writer.interface.flush();
+    var buf: [107]u8 = undefined;
+    try std.testing.expectEqual(linux.ReadAllResult.full, linux.readAll(pair[0], &buf));
+    try std.testing.expectEqualStrings("42-abc-", buf[0..7]);
+    try std.testing.expect(std.mem.allEqual(u8, buf[7..], 'x'));
+
+    // with SIGPIPE at its default, which kills, a peer that hung up reports
+    // EPIPE. The test runner's std.Io.Threaded installs a SIGPIPE handler, so
+    // without this a plain writev would also report EPIPE.
+    const default: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.PIPE, &default, &old);
+    defer std.posix.sigaction(std.posix.SIG.PIPE, &old, null);
+    linux.close(.socket, pair[1]);
+    const hung_up = testFds(linux.socketpair(.stream, .{}));
+    linux.close(.socket, hung_up[0]);
+    defer linux.close(.socket, hung_up[1]);
+    var failing: linux.FdWriter = .init(hung_up[1], &buffer, .{ .drain = .sendmsg });
     try failing.interface.writeAll("data");
     try std.testing.expectError(error.WriteFailed, failing.interface.flush());
     try std.testing.expectEqual(std.os.linux.E.PIPE, failing.errno);
@@ -1343,7 +1399,7 @@ test "FdWriter retries EINTR" {
         result: error{WriteFailed}!void = undefined,
         fn run(c: *@This()) void {
             var buf: [16]u8 = undefined;
-            var writer: linux.FdWriter = .init(c.p.pipe[1], &buf);
+            var writer: linux.FdWriter = .init(c.p.pipe[1], &buf, .{ .drain = .writev });
             c.result = writer.interface.splatByteAll('y', 100);
             if (c.result) |_| c.result = writer.interface.flush() else |_| {}
         }
@@ -1684,7 +1740,7 @@ test "write many slices and splats through an FdWriter" {
     const fd = testMemfd(.{});
     defer linux.close(.memfd, fd);
     var buffer: [4]u8 = undefined;
-    var writer: linux.FdWriter = .init(fd, &buffer);
+    var writer: linux.FdWriter = .init(fd, &buffer, .{ .drain = .writev });
     // more slices than one writev takes
     var slices: [10][]const u8 = undefined;
     for (&slices, 0..) |*slice, i| slice.* = "0123456789"[i..][0..1];
@@ -2125,6 +2181,35 @@ test "check whether a child has exited" {
     };
     try std.testing.expect(std.os.linux.W.IFSIGNALED(status));
     try std.testing.expectEqual(std.os.linux.SIG.KILL, std.os.linux.W.TERMSIG(status));
+}
+
+test "pidfdOpen and waitid" {
+    switch (linux.fork()) {
+        .child => std.os.linux.exit_group(3),
+        .parent => |pid| {
+            const pidfd = testFd(linux.pidfdOpen(pid));
+            defer linux.close(.pidfd, pidfd);
+            try std.testing.expect(testIsCloexec(pidfd));
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 3 } };
+            try std.testing.expectEqual(exited, linux.waitid(pidfd, .keep));
+            try std.testing.expectEqual(exited, linux.waitid(pidfd, .reap));
+            const reaped: linux.WaitidResult = .{ .errno = .CHILD };
+            try std.testing.expectEqual(reaped, linux.waitid(pidfd, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("fork errno {d}", .{e}),
+    }
+
+    switch (linux.fork()) {
+        .child => while (true) linux.nanosleep(std.time.ns_per_s),
+        .parent => |pid| {
+            const pidfd = testFd(linux.pidfdOpen(pid));
+            defer linux.close(.pidfd, pidfd);
+            try expectSuccess(linux.kill(pid, .KILL));
+            const killed: linux.WaitidResult = .{ .exit = .{ .killed = .KILL } };
+            try std.testing.expectEqual(killed, linux.waitid(pidfd, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("fork errno {d}", .{e}),
+    }
 }
 
 const std = @import("std");

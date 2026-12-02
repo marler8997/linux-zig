@@ -186,7 +186,7 @@ on the fd you need plus one that becomes readable when it's time to stop:
 - a pidfd from `pidfd_open`, which becomes readable when the process exits, to
   wait for a child with a timeout.
 
-linux-zig doesn't wrap `signalfd` or `pidfd_open` yet. There are also:
+linux-zig doesn't wrap `signalfd` yet. There are also:
 
 - `shutdown` from another thread, which stops a blocked `accept` or `recv`;
 - `LOCK_NB` in a loop, to take a lock;
@@ -228,8 +228,8 @@ over a unix socket, or a parent can leave one open, and most syscalls reject an
 
 Only these wrappers still treat `EBADF` as misuse:
 
-- `dup`, `getfl`, `dup2` with equal fds, and `close` with a kind that can't
-  flush, which accept any open fd;
+- `dup`, `getfl`, `setCloexec`, `dup2` with equal fds, and `close` with a kind
+  that can't flush, which accept any open fd;
 - `epoll.del`, whose fd must already be in the set.
 
 `dup2` with different fds returns `EBADF`, because it can also mean the new fd
