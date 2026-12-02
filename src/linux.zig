@@ -23,6 +23,7 @@ pub const FdKind = enum {
     epoll,
     eventfd,
     memfd,
+    pidfd,
     dev_null,
     /// Opened with O_PATH, whatever the file is.
     o_path,
@@ -46,6 +47,7 @@ pub const CloseKind = struct {
     pub const epoll: CloseKind = .fromFdKind(.epoll);
     pub const eventfd: CloseKind = .fromFdKind(.eventfd);
     pub const memfd: CloseKind = .fromFdKind(.memfd);
+    pub const pidfd: CloseKind = .fromFdKind(.pidfd);
     pub const dev_null: CloseKind = .fromFdKind(.dev_null);
     pub const o_path: CloseKind = .fromFdKind(.o_path);
 
@@ -58,6 +60,7 @@ pub const CloseKind = struct {
             .epoll,
             .eventfd,
             .memfd,
+            .pidfd,
             .dev_null,
             .o_path,
             => .flush_unreachable,
@@ -275,13 +278,18 @@ pub fn chdir(path: [*:0]const u8) std.os.linux.E {
     };
 }
 
-/// With cloexec, an RLIMIT_NOFILE of 0 returns EINVAL instead of EMFILE.
-pub fn dup(fd: std.os.linux.fd_t, opt: struct { cloexec: bool = true }) FdResult {
-    const rc = if (opt.cloexec) std.os.linux.fcntl(
+/// The new fd is the lowest free one at or above min. EINVAL means min is at
+/// or above RLIMIT_NOFILE, so an RLIMIT_NOFILE of 0 returns EINVAL instead of
+/// EMFILE.
+pub fn dup(fd: std.os.linux.fd_t, opt: struct {
+    cloexec: bool = true,
+    min: std.os.linux.fd_t = 0,
+}) FdResult {
+    const rc = std.os.linux.fcntl(
         fd,
-        std.os.linux.F.DUPFD_CLOEXEC,
-        0,
-    ) else std.os.linux.dup(fd);
+        if (opt.cloexec) std.os.linux.F.DUPFD_CLOEXEC else std.os.linux.F.DUPFD,
+        @intCast(opt.min),
+    );
     return switch (std.os.linux.errno(rc)) {
         .SUCCESS => .{ .fd = @intCast(rc) },
         .BADF => apiMisuse("dup fd {} returned EBADF", .{fd}),
@@ -308,6 +316,20 @@ pub fn dup2(old_fd: std.os.linux.fd_t, new_fd: std.os.linux.fd_t) std.os.linux.E
         .BUSY => continue,
         else => |e| return e,
     };
+}
+
+/// Sets fd's close-on-exec flag, so a child doesn't inherit it across exec.
+/// dup2(fd, fd) clears it.
+pub fn setCloexec(fd: std.os.linux.fd_t) void {
+    switch (std.os.linux.errno(std.os.linux.fcntl(
+        fd,
+        std.os.linux.F.SETFD,
+        std.os.linux.FD_CLOEXEC,
+    ))) {
+        .SUCCESS => {},
+        .BADF => apiMisuse("fcntl F_SETFD fd {} returned EBADF", .{fd}),
+        else => |e| panicUnexpectedErrno("fcntl F_SETFD", e),
+    }
 }
 
 /// EPERM means the caller is a process group leader. A forked child isn't one
@@ -385,6 +407,58 @@ pub fn waitpid(comptime mode: WaitpidMode, pid: std.os.linux.pid_t) switch (mode
             else => |e| return .{ .errno = e },
         }
     }
+}
+
+/// An fd for the process pid, which polls readable once the process exits and
+/// which waitid takes. It's close-on-exec and blocking. A pid can name another
+/// process once its own was reaped, so open a child's pidfd before anything
+/// waits for it. ESRCH means pid has no process.
+pub fn pidfdOpen(pid: std.os.linux.pid_t) FdResult {
+    const rc = std.os.linux.pidfd_open(pid, 0);
+    return switch (std.os.linux.errno(rc)) {
+        .SUCCESS => .{ .fd = @intCast(rc) },
+        else => |e| .{ .errno = e },
+    };
+}
+
+/// How a process ended.
+pub const ProcessExit = union(enum) {
+    /// The exit code.
+    exited: u8,
+    killed: std.os.linux.SIG,
+    /// Killed by a signal that dumped core.
+    dumped: std.os.linux.SIG,
+};
+pub const WaitidResult = union(enum) { exit: ProcessExit, errno: std.os.linux.E };
+/// Waits for the process pidfd refers to, a child of this process, to exit.
+/// keep leaves it waitable (WNOWAIT), so a later call returns the same exit;
+/// reap doesn't. ECHILD means it isn't a child of this process, it was already
+/// reaped, or the kernel reaped it because SIGCHLD is ignored. EINVAL means a
+/// kernel older than 5.4, which can't wait on a pidfd.
+pub fn waitid(pidfd: std.os.linux.fd_t, mode: enum { keep, reap }) WaitidResult {
+    const flags: u32 = switch (mode) {
+        .keep => std.os.linux.W.EXITED | std.os.linux.W.NOWAIT,
+        .reap => std.os.linux.W.EXITED,
+    };
+    var info: std.os.linux.siginfo_t = undefined;
+    while (true) {
+        switch (std.os.linux.errno(std.os.linux.waitid(.PIDFD, pidfd, &info, flags, null))) {
+            .SUCCESS => break,
+            .INTR => {},
+            else => |e| return .{ .errno = e },
+        }
+    }
+    const status = info.fields.common.second.sigchld.status;
+    const code: std.os.linux.CLD = @fromBackingInt(info.code);
+    return .{
+        .exit = switch (code) {
+            .EXITED => .{ .exited = @intCast(status) },
+            .KILLED => .{ .killed = @fromBackingInt(@intCast(status)) },
+            .DUMPED => .{ .dumped = @fromBackingInt(@intCast(status)) },
+            // WEXITED reports only exits
+            else => std.debug.panic("waitid returned code {d}", .{info.code}),
+        },
+    };
 }
 
 pub const ExecveKind = enum {
@@ -1376,18 +1450,33 @@ pub fn writeAll(fd: std.os.linux.fd_t, bytes: []const u8) ?WriteIncomplete {
 
 /// A std.Io.Writer that drains with one writev of the buffer, data and splat,
 /// like std's streaming file writer. A broken pipe raises SIGPIPE, which kills
-/// the process unless ignored.
+/// the process unless ignored; with .sendmsg it doesn't.
 pub const FdWriter = struct {
     fd: std.os.linux.fd_t,
+    drain: Drain,
     /// The errno behind the last error.WriteFailed.
     errno: std.os.linux.E = undefined,
     interface: std.Io.Writer,
 
-    pub fn init(fd: std.os.linux.fd_t, buffer: []u8) FdWriter {
-        return .{ .fd = fd, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    /// The syscall that drains.
+    pub const Drain = enum {
+        /// Works on any fd.
+        writev,
+        /// sendmsg with MSG_NOSIGNAL, so a peer that hung up fails the write
+        /// with EPIPE instead of raising SIGPIPE. fd must be a connected
+        /// socket: on any other file the write fails with ENOTSOCK.
+        sendmsg,
+    };
+
+    pub fn init(fd: std.os.linux.fd_t, buffer: []u8, opt: struct { drain: Drain }) FdWriter {
+        return .{
+            .fd = fd,
+            .drain = opt.drain,
+            .interface = .{ .vtable = &.{ .drain = drainFd }, .buffer = buffer },
+        };
     }
 
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) error{WriteFailed}!usize {
+    fn drainFd(w: *std.Io.Writer, data: []const []const u8, splat: usize) error{WriteFailed}!usize {
         const self: *FdWriter = @alignCast(@fieldParentPtr("interface", w));
         var iovecs: Iovecs = .{};
         iovecs.add(w.buffered());
@@ -1408,7 +1497,18 @@ pub const FdWriter = struct {
         }
         if (iovecs.count == 0) return 0;
         while (true) {
-            const rc = std.os.linux.writev(self.fd, &iovecs.buf, iovecs.count);
+            const rc = switch (self.drain) {
+                .writev => std.os.linux.writev(self.fd, &iovecs.buf, iovecs.count),
+                .sendmsg => std.os.linux.sendmsg(self.fd, &.{
+                    .name = null,
+                    .namelen = 0,
+                    .iov = &iovecs.buf,
+                    .iovlen = iovecs.count,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                }, std.os.linux.MSG.NOSIGNAL),
+            };
             switch (std.os.linux.errno(rc)) {
                 .SUCCESS => {
                     if (rc == 0) panicZeroWrite(self.fd, iovecs.totalSize());
