@@ -1385,6 +1385,36 @@ pub fn write(fd: std.os.linux.fd_t, bytes: []const u8) SizeResult {
     }
 }
 
+/// Writes what fits of iovecs' bytes, in order. More than 1024 iovecs
+/// (UIO_MAXIOV) fail with EINVAL. EAGAIN means a non-blocking fd has no room.
+/// A broken pipe raises SIGPIPE, which kills the process unless ignored.
+///
+/// It sanitizes iovecs first, which is why they aren't const: it sets the base
+/// of each empty one, because the kernel checks every base, and in Zig an empty
+/// slice's ptr often fails that check. See "Why writev sanitizes iovecs" in the
+/// README. For const iovecs, see writevSanitized.
+pub fn writev(fd: std.os.linux.fd_t, iovecs: []std.posix.iovec_const) SizeResult {
+    iovecsSanitize(iovecs);
+    return writevSanitized(fd, iovecs);
+}
+
+/// writev for iovecs that don't need sanitizing, so they can be const, such as
+/// a literal. Every iovec's base must be a user address, even an empty iovec's:
+/// the kernel checks them all, and fails the whole write with EFAULT otherwise.
+/// An empty slice's ptr often isn't one: a zero-length allocation's is
+/// maxInt(usize), and `&.{}`'s is undefined. See "Why writev sanitizes iovecs"
+/// in the README.
+pub fn writevSanitized(fd: std.os.linux.fd_t, iovecs: []const std.posix.iovec_const) SizeResult {
+    while (true) {
+        const rc = std.os.linux.writev(fd, iovecs.ptr, iovecs.len);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => return .{ .size = rc },
+            .INTR => {},
+            else => |e| return .{ .errno = e },
+        }
+    }
+}
+
 pub const ReadAllResult = union(enum) {
     full,
     /// The file ended after this many bytes, before buf was full.
@@ -1451,6 +1481,73 @@ pub fn writeAll(fd: std.os.linux.fd_t, bytes: []const u8) ?WriteIncomplete {
         }
     }
     return null;
+}
+
+/// Writes all of iovecs' bytes, in order, retrying partial writes. Returns null
+/// once they're all written. More than 1024 iovecs (UIO_MAXIOV) fail with
+/// EINVAL. A broken pipe raises SIGPIPE, which kills the process unless
+/// ignored.
+///
+/// It modifies iovecs: like writev, it sanitizes them first, and it resumes a
+/// partial write with iovecsAdvance. So after a failure they no longer say
+/// what's left. To resume from written, keep a copy.
+pub fn writevAll(fd: std.os.linux.fd_t, iovecs: []std.posix.iovec_const) ?WriteIncomplete {
+    iovecsSanitize(iovecs);
+    return writevAllSanitized(fd, iovecs);
+}
+
+/// writevAll for iovecs that don't need sanitizing: as with writevSanitized,
+/// every iovec's base must be a user address, even an empty iovec's. It still
+/// modifies iovecs, to resume a partial write.
+pub fn writevAllSanitized(fd: std.os.linux.fd_t, iovecs: []std.posix.iovec_const) ?WriteIncomplete {
+    var written: usize = 0;
+    var remaining = iovecsAdvance(iovecs, 0);
+    while (remaining.len > 0) {
+        const rc = std.os.linux.writev(fd, remaining.ptr, remaining.len);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) {
+                    var size: usize = 0;
+                    for (remaining) |iovec| size += iovec.len;
+                    panicZeroWrite(fd, size);
+                }
+                written += rc;
+                remaining = iovecsAdvance(remaining, rc);
+            },
+            .INTR => {},
+            else => |e| return .{ .written = written, .errno = e },
+        }
+    }
+    return null;
+}
+
+/// The rest of iovecs after their first size bytes, such as what a partial
+/// writev left. It skips the iovecs within size and the empty ones after them,
+/// and advances the one size ends in, in place. So the result starts with a
+/// non-empty iovec, or is empty once size reaches the end. size must be at
+/// most the iovecs' total size.
+pub fn iovecsAdvance(iovecs: []std.posix.iovec_const, size: usize) []std.posix.iovec_const {
+    var remaining = iovecs;
+    var left = size;
+    while (remaining.len > 0) : (remaining = remaining[1..]) {
+        if (left < remaining[0].len) {
+            remaining[0].base += left;
+            remaining[0].len -= left;
+            return remaining;
+        }
+        left -= remaining[0].len;
+    }
+    if (left != 0) apiMisuse("iovecsAdvance {} bytes past the iovecs' end", .{left});
+    return remaining;
+}
+
+/// Gives each empty iovec a base the kernel accepts: the iovec's own address.
+/// An empty iovec's base means nothing, so they still describe the same bytes.
+/// See "Why writev sanitizes iovecs" in the README.
+fn iovecsSanitize(iovecs: []std.posix.iovec_const) void {
+    for (iovecs) |*iovec| {
+        if (iovec.len == 0) iovec.base = @ptrCast(iovec);
+    }
 }
 
 /// A std.Io.Writer that drains with one writev of the buffer, data and splat,

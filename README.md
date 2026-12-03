@@ -245,3 +245,32 @@ std chooses the other way: `std.Io.Threaded` passes `EBADF` to `errnoBug`,
 which panics in Debug builds and returns `error.Unexpected` otherwise. That
 catches use-after-close, the far more common cause of `EBADF`, at the cost of
 a Debug build crashing when an NFS server reboots.
+
+## Why writev sanitizes iovecs
+
+The kernel checks every iovec's base before it writes anything, even the base
+of an empty iovec (`__import_iovec` in `lib/iov_iter.c`). A base outside the
+range of user addresses fails the whole write with `EFAULT`.
+
+In Zig an empty slice often has such a ptr, because nothing reads through it:
+
+- a zero-length allocation's is `maxInt(usize)`, such as what
+  `allocator.alloc(u8, 0)` or `allocator.dupe(u8, "")` returns;
+- `&.{}`'s is undefined, which is `0xaaaaaaaaaaaaaaaa` in a Debug build. An
+  empty `ArrayList`'s `items` is one.
+
+So an iovec built from a slice, as `.{ .base = slice.ptr, .len = slice.len }`,
+works until the slice is empty. The failure depends on the data, and for `&.{}`
+on the build mode, so testing can miss it.
+
+`writev` and `writevAll` sanitize their iovecs first: they set the base of each
+empty iovec to the iovec's own address, which always passes the check. An empty
+iovec's base means nothing, so the iovecs still describe the same bytes. This
+is why they take iovecs that aren't const.
+
+`writevSanitized` and `writevAllSanitized` skip that step, for iovecs that
+can't have such a base. `writevSanitized` takes const iovecs, such as a
+literal. `writevAllSanitized` still modifies its iovecs, to resume a partial
+write.
+
+`FdWriter` builds its own iovecs, and leaves empty slices out.

@@ -1364,6 +1364,245 @@ test "writeAll retries EINTR" {
     try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), call.result);
 }
 
+test "iovecsAdvance" {
+    const bytes = "abcdefg";
+    const Case = struct { size: usize, rest: []const []const u8 };
+    for ([_]Case{
+        .{ .size = 0, .rest = &.{ "abc", "", "defg", "" } },
+        .{ .size = 2, .rest = &.{ "c", "", "defg", "" } },
+        .{ .size = 3, .rest = &.{ "defg", "" } },
+        .{ .size = 5, .rest = &.{ "fg", "" } },
+        .{ .size = 7, .rest = &.{} },
+    }) |case| {
+        var iovecs = [_]std.posix.iovec_const{
+            .{ .base = bytes, .len = 0 },
+            .{ .base = bytes, .len = 3 },
+            .{ .base = bytes[3..], .len = 0 },
+            .{ .base = bytes[3..], .len = 4 },
+            .{ .base = bytes[7..], .len = 0 },
+        };
+        const rest = linux.iovecsAdvance(&iovecs, case.size);
+        try std.testing.expectEqual(case.rest.len, rest.len);
+        for (case.rest, rest) |expected, iovec| {
+            try std.testing.expectEqualStrings(expected, iovec.base[0..iovec.len]);
+        }
+    }
+    try std.testing.expectEqual(0, linux.iovecsAdvance(&.{}, 0).len);
+}
+
+test "writev writes what fits, in order" {
+    const pipe = testFds(linux.pipe2(.nonblocking));
+    defer linux.close(.pipe, pipe[0]);
+    defer linux.close(.pipe, pipe[1]);
+    try std.testing.expectEqual(linux.SizeResult{ .size = 0 }, linux.writev(pipe[1], &.{}));
+    // an empty slice whose ptr isn't an address a process can have, as a
+    // zero-length allocation's is, which the kernel fails with EFAULT
+    const empty = @as([*]const u8, @ptrFromInt(std.math.maxInt(usize)))[0..0];
+    var parts = [_]std.posix.iovec_const{
+        .{ .base = empty.ptr, .len = 0 },
+        .{ .base = "ab", .len = 2 },
+        .{ .base = empty.ptr, .len = 0 },
+        .{ .base = "cde", .len = 3 },
+        .{ .base = empty.ptr, .len = 0 },
+    };
+    // the iovecs still describe the same bytes afterwards
+    for (0..2) |_| {
+        try std.testing.expectEqual(linux.SizeResult{ .size = 5 }, linux.writev(pipe[1], &parts));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(linux.SizeResult{ .size = 5 }, linux.read(pipe[0], &buf));
+        try std.testing.expectEqualStrings("abcde", buf[0..5]);
+    }
+    var only_empty: [2]std.posix.iovec_const = @splat(.{ .base = empty.ptr, .len = 0 });
+    try std.testing.expectEqual(linux.SizeResult{ .size = 0 }, linux.writev(pipe[1], &only_empty));
+    // a full pipe takes what fits
+    try expectSuccess(std.os.linux.errno(std.os.linux.fcntl(
+        pipe[1],
+        std.os.linux.F.SETPIPE_SZ,
+        std.heap.pageSize(),
+    )));
+    const big: [64 * 1024]u8 = @splat('x');
+    var halves = [_]std.posix.iovec_const{
+        .{ .base = &big, .len = big.len / 2 },
+        .{ .base = big[big.len / 2 ..].ptr, .len = big.len / 2 },
+    };
+    const written = testSize(linux.writev(pipe[1], &halves));
+    try std.testing.expect(written > 0 and written < big.len);
+    try std.testing.expectEqual(linux.SizeResult{ .errno = .AGAIN }, linux.writev(pipe[1], &halves));
+}
+
+test "writevSanitized and writevAllSanitized write iovecs that need no sanitizing" {
+    const pipe = testFds(linux.pipe2(.nonblocking));
+    defer linux.close(.pipe, pipe[0]);
+    defer linux.close(.pipe, pipe[1]);
+    // const iovecs, such as a literal
+    try std.testing.expectEqual(linux.SizeResult{ .size = 5 }, linux.writevSanitized(pipe[1], &.{
+        .{ .base = "ab", .len = 2 },
+        .{ .base = "", .len = 0 },
+        .{ .base = "cde", .len = 3 },
+    }));
+    var iovecs = [_]std.posix.iovec_const{
+        .{ .base = "", .len = 0 },
+        .{ .base = "fg", .len = 2 },
+        .{ .base = "", .len = 0 },
+        .{ .base = "hij", .len = 3 },
+        .{ .base = "", .len = 0 },
+    };
+    try std.testing.expectEqual(
+        @as(?linux.WriteIncomplete, null),
+        linux.writevAllSanitized(pipe[1], &iovecs),
+    );
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(linux.SizeResult{ .size = 10 }, linux.read(pipe[0], &buf));
+    try std.testing.expectEqualStrings("abcdefghij", buf[0..10]);
+}
+
+test "writev retries EINTR" {
+    const Call = struct {
+        p: TestPipeCall,
+        result: linux.SizeResult = undefined,
+        fn run(c: *@This()) void {
+            var iovecs = [_]std.posix.iovec_const{.{ .base = "y", .len = 1 }};
+            c.result = linux.writev(c.p.pipe[1], &iovecs);
+        }
+        fn unblock(c: *@This()) void {
+            testDrain(c.p.pipe[0], c.p.filled);
+        }
+    };
+    var call: Call = .{ .p = .init(.full) };
+    defer call.p.deinit();
+    try testRetriesEintr(Call, &call);
+    try std.testing.expectEqual(linux.SizeResult{ .size = 1 }, call.result);
+}
+
+test "writevAll retries EINTR" {
+    // the pipe is full, so the signal interrupts a writev that wrote nothing,
+    // which fails with EINTR
+    const Call = struct {
+        p: TestPipeCall,
+        result: ?linux.WriteIncomplete = undefined,
+        fn run(c: *@This()) void {
+            var iovecs = [_]std.posix.iovec_const{
+                .{ .base = "ab", .len = 2 },
+                .{ .base = "cde", .len = 3 },
+            };
+            c.result = linux.writevAll(c.p.pipe[1], &iovecs);
+        }
+        fn unblock(c: *@This()) void {
+            testDrain(c.p.pipe[0], c.p.filled);
+        }
+    };
+    var call: Call = .{ .p = .init(.full) };
+    defer call.p.deinit();
+    try testRetriesEintr(Call, &call);
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), call.result);
+    var buf: [5]u8 = undefined;
+    try std.testing.expectEqual(linux.ReadAllResult.full, linux.readAll(call.p.pipe[0], &buf));
+    try std.testing.expectEqualStrings("abcde", &buf);
+}
+
+test "writevAll continues after a partial write" {
+    // more than the pipe holds, so the signal interrupts a writev that already
+    // wrote part of an iovec, which returns what it wrote instead of EINTR
+    const sizes = [_]usize{ 40000, 0, 30000, 30000 };
+    const Call = struct {
+        p: TestPipeCall,
+        sent: [100000]u8,
+        received: [100000]u8 = undefined,
+        result: ?linux.WriteIncomplete = undefined,
+        fn run(c: *@This()) void {
+            var iovecs: [sizes.len]std.posix.iovec_const = undefined;
+            var offset: usize = 0;
+            for (&iovecs, sizes) |*iovec, size| {
+                iovec.* = .{ .base = c.sent[offset..].ptr, .len = size };
+                offset += size;
+            }
+            c.result = linux.writevAll(c.p.pipe[1], &iovecs);
+        }
+        fn unblock(c: *@This()) void {
+            std.debug.assert(linux.readAll(c.p.pipe[0], &c.received) == .full);
+        }
+    };
+    var call: Call = .{ .p = .init(.empty), .sent = undefined };
+    defer call.p.deinit();
+    for (&call.sent, 0..) |*byte, i| byte.* = @truncate(i % 251);
+    try testRetriesEintr(Call, &call);
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), call.result);
+    try std.testing.expectEqualSlices(u8, &call.sent, &call.received);
+}
+
+test "writevAll skips empty iovecs" {
+    const pipe = testFds(linux.pipe2(.nonblocking));
+    defer linux.close(.pipe, pipe[0]);
+    defer linux.close(.pipe, pipe[1]);
+    // an empty slice whose ptr isn't an address a process can have, as a
+    // zero-length allocation's is, which the kernel fails with EFAULT
+    const empty = @as([*]const u8, @ptrFromInt(std.math.maxInt(usize)))[0..0];
+    var iovecs = [_]std.posix.iovec_const{
+        .{ .base = empty.ptr, .len = 0 },
+        .{ .base = "ab", .len = 2 },
+        .{ .base = empty.ptr, .len = 0 },
+        .{ .base = empty.ptr, .len = 0 },
+        .{ .base = "cde", .len = 3 },
+        .{ .base = empty.ptr, .len = 0 },
+    };
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), linux.writevAll(pipe[1], &iovecs));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(linux.SizeResult{ .size = 5 }, linux.read(pipe[0], &buf));
+    try std.testing.expectEqualStrings("abcde", buf[0..5]);
+
+    // nothing to write
+    var only_empty: [2]std.posix.iovec_const = @splat(.{ .base = empty.ptr, .len = 0 });
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), linux.writevAll(pipe[1], &only_empty));
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), linux.writevAll(pipe[1], &.{}));
+    try std.testing.expectEqual(linux.SizeResult{ .errno = .AGAIN }, linux.read(pipe[0], &buf));
+}
+
+test "writevAll reports what it wrote before a failure" {
+    const pipe = testFds(linux.pipe2(.nonblocking));
+    defer linux.close(.pipe, pipe[0]);
+    defer linux.close(.pipe, pipe[1]);
+    try expectSuccess(std.os.linux.errno(std.os.linux.fcntl(
+        pipe[1],
+        std.os.linux.F.SETPIPE_SZ,
+        std.heap.pageSize(),
+    )));
+    var sent: [64 * 1024]u8 = undefined;
+    for (&sent, 0..) |*byte, i| byte.* = @truncate(i % 251);
+    // the first writev takes what fits, and the next one fails
+    var iovecs = [_]std.posix.iovec_const{
+        .{ .base = &sent, .len = 100 },
+        .{ .base = sent[100..].ptr, .len = sent.len - 100 },
+    };
+    const incomplete = linux.writevAll(pipe[1], &iovecs) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(std.os.linux.E.AGAIN, incomplete.errno);
+    try std.testing.expect(incomplete.written > 100 and incomplete.written < sent.len);
+    var received: [sent.len]u8 = undefined;
+    try std.testing.expectEqual(
+        linux.ReadAllResult{ .fail = .{ .read = incomplete.written, .errno = .AGAIN } },
+        linux.readAll(pipe[0], &received),
+    );
+    try std.testing.expectEqualSlices(u8, sent[0..incomplete.written], received[0..incomplete.written]);
+}
+
+test "more iovecs than UIO_MAXIOV fail with EINVAL" {
+    const fd = testMemfd(.{});
+    defer linux.close(.memfd, fd);
+    const max = std.os.linux.IOV_MAX;
+    const one: std.posix.iovec_const = .{ .base = "x", .len = 1 };
+    var iovecs: [max + 1]std.posix.iovec_const = @splat(one);
+    try std.testing.expectEqual(linux.SizeResult{ .size = max }, linux.writev(fd, iovecs[0..max]));
+    try std.testing.expectEqual(linux.SizeResult{ .errno = .INVAL }, linux.writev(fd, &iovecs));
+    // empty iovecs count too
+    iovecs[1].len = 0;
+    try std.testing.expectEqual(linux.SizeResult{ .errno = .INVAL }, linux.writev(fd, &iovecs));
+    try std.testing.expectEqual(
+        @as(?linux.WriteIncomplete, .{ .written = 0, .errno = .INVAL }),
+        linux.writevAll(fd, &iovecs),
+    );
+    try std.testing.expectEqual(@as(?linux.WriteIncomplete, null), linux.writevAll(fd, iovecs[0..max]));
+    try std.testing.expectEqual(linux.FileSizeResult{ .size = 2 * max - 1 }, linux.fileSize(fd));
+}
+
 test "FdReader retries EINTR" {
     const Call = struct {
         p: TestPipeCall,
