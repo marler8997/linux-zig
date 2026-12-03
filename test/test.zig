@@ -935,6 +935,22 @@ test "size, map and read a file" {
     try std.testing.expectEqualStrings("hello wo", &buf);
 }
 
+test "access a path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir: linux.DirFd = .fromFd(tmp.dir.handle);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "" });
+    try expectSuccess(linux.access(dir, "file", .{}));
+    try expectSuccess(linux.access(dir, "file", .{ .read = true, .write = true }));
+    // a file with no execute bit isn't executable, even for root
+    try std.testing.expectEqual(
+        std.os.linux.E.ACCES,
+        linux.access(dir, "file", .{ .execute = true }),
+    );
+    try std.testing.expectEqual(std.os.linux.E.NOENT, linux.access(dir, "missing", .{}));
+    try std.testing.expectEqual(std.os.linux.E.NOTDIR, linux.access(dir, "file/missing", .{}));
+}
+
 test "unlink files and directories" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

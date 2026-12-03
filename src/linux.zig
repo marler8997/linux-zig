@@ -1073,6 +1073,32 @@ pub fn flock(fd: std.os.linux.fd_t, operation: i32) std.os.linux.E {
     };
 }
 
+/// The permissions access checks for, besides that the path exists. An empty
+/// mode checks only that it exists (F_OK).
+pub const AccessMode = packed struct(u32) {
+    execute: bool = false,
+    write: bool = false,
+    read: bool = false,
+    unused: u29 = 0,
+};
+
+/// Checks that something is at path, with the permissions mode asks for, as
+/// the process's real user and group rather than its effective ones. ENOENT
+/// means nothing is at path, as does ENOTDIR when a component before the last
+/// isn't a directory. EACCES means mode is denied, or a directory on the path
+/// can't be searched.
+pub fn access(dir_fd: DirFd, path: [*:0]const u8, mode: AccessMode) std.os.linux.E {
+    while (true) switch (std.os.linux.errno(std.os.linux.faccessat(
+        @backingInt(dir_fd),
+        path,
+        @bitCast(mode),
+        0,
+    ))) {
+        .INTR => {},
+        else => |e| return e,
+    };
+}
+
 /// A file that doesn't exist counts as unlinked.
 pub fn unlink(dir_fd: DirFd, path: [*:0]const u8, flags: u32) std.os.linux.E {
     while (true) switch (std.os.linux.errno(std.os.linux.unlinkat(
