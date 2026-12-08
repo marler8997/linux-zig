@@ -371,6 +371,55 @@ pub fn fork() ForkResult {
     };
 }
 
+pub const Clone3Kind = enum {
+    /// fork, with a pidfd of the child made with it (CLONE_PIDFD), where
+    /// pidfd_open after fork can open the pid of another process if something
+    /// reaps the child first.
+    fork_pidfd,
+};
+pub const Clone3Result = union(enum) {
+    child,
+    /// The pidfd is close-on-exec.
+    parent: struct { pid: std.os.linux.pid_t, pidfd: std.os.linux.fd_t },
+    parent_errno: std.os.linux.E,
+};
+/// Only fork-like kinds: the child returns from this call, so it can't be
+/// given a stack of its own or share this process's memory. Makes the raw
+/// syscall, as fork does. ENOSYS means Linux before 5.3; EAGAIN as fork.
+pub fn clone3(comptime kind: Clone3Kind) Clone3Result {
+    var pidfd: std.os.linux.fd_t = undefined;
+    // struct clone_args, CLONE_ARGS_SIZE_VER0
+    const args = extern struct {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+    }{
+        .flags = switch (kind) {
+            .fork_pidfd => std.os.linux.CLONE.PIDFD,
+        },
+        .pidfd = @intFromPtr(&pidfd),
+        .child_tid = 0,
+        .parent_tid = 0,
+        .exit_signal = @backingInt(std.os.linux.SIG.CHLD),
+        .stack = 0,
+        .stack_size = 0,
+        .tls = 0,
+    };
+    const rc = std.os.linux.syscall2(.clone3, @intFromPtr(&args), @sizeOf(@TypeOf(args)));
+    return switch (std.os.linux.errno(rc)) {
+        .SUCCESS => if (rc == 0)
+            .child
+        else
+            .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+        else => |e| .{ .parent_errno = e },
+    };
+}
+
 pub const WaitpidMode = enum {
     /// Waits for the child to exit.
     block,

@@ -2467,5 +2467,19 @@ test "pidfdOpen and waitid" {
     }
 }
 
+test "clone3 fork_pidfd" {
+    switch (linux.clone3(.fork_pidfd)) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |parent| {
+            defer linux.close(.pidfd, parent.pidfd);
+            try std.testing.expect(testIsCloexec(parent.pidfd));
+            try std.testing.expect(parent.pid > 0);
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitid(parent.pidfd, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),
+    }
+}
+
 const std = @import("std");
 const linux = @import("linux");
