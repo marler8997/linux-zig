@@ -376,17 +376,19 @@ pub const CloneKind = enum {
     /// pidfd_open after fork can open the pid of another process if something
     /// reaps the child first.
     fork_pidfd,
+    /// fork, with no pidfd.
+    fork,
 };
 pub const CloneOptions = struct {
     /// The signal the child's exit sends this process, usually CHLD. With
     /// null it sends none: waits without __WALL or __WCLONE, such as
     /// waitpid(-1) or the waitpid wrapper, skip the child, and SIGCHLD set to
-    /// SIG_IGN doesn't reap it. waitid on its pidfd passes __WALL. execve
+    /// SIG_IGN doesn't reap it. waitid and waitidPid pass __WALL. execve
     /// sets the exit signal back to SIGCHLD, so null holds only until the
     /// child execs.
     exit_signal: ?std.os.linux.SIG,
 };
-pub const CloneResult = union(enum) {
+pub const ForkPidfdResult = union(enum) {
     child,
     /// The pidfd is close-on-exec.
     parent: struct { pid: std.os.linux.pid_t, pidfd: std.os.linux.fd_t },
@@ -394,7 +396,10 @@ pub const CloneResult = union(enum) {
 };
 /// ENOSYS means Linux before 5.3. EAGAIN means RLIMIT_NPROC or the pid limit
 /// was reached.
-pub fn clone3(comptime kind: CloneKind, options: CloneOptions) CloneResult {
+pub fn clone3(comptime kind: CloneKind, options: CloneOptions) switch (kind) {
+    .fork_pidfd => ForkPidfdResult,
+    .fork => ForkResult,
+} {
     var pidfd: std.os.linux.fd_t = undefined;
     // struct clone_args, CLONE_ARGS_SIZE_VER0
     const args = extern struct {
@@ -409,8 +414,12 @@ pub fn clone3(comptime kind: CloneKind, options: CloneOptions) CloneResult {
     }{
         .flags = switch (kind) {
             .fork_pidfd => std.os.linux.CLONE.PIDFD,
+            .fork => 0,
         },
-        .pidfd = @intFromPtr(&pidfd),
+        .pidfd = switch (kind) {
+            .fork_pidfd => @intFromPtr(&pidfd),
+            .fork => 0,
+        },
         .child_tid = 0,
         .parent_tid = 0,
         .exit_signal = if (options.exit_signal) |signal| @backingInt(signal) else 0,
@@ -420,39 +429,46 @@ pub fn clone3(comptime kind: CloneKind, options: CloneOptions) CloneResult {
     };
     const rc = std.os.linux.syscall2(.clone3, @intFromPtr(&args), @sizeOf(@TypeOf(args)));
     return switch (std.os.linux.errno(rc)) {
-        .SUCCESS => if (rc == 0)
-            .child
-        else
-            .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+        .SUCCESS => if (rc == 0) .child else switch (kind) {
+            .fork_pidfd => .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+            .fork => .{ .parent = @intCast(rc) },
+        },
         else => |e| .{ .parent_errno = e },
     };
 }
 
-/// EINVAL means Linux before 5.2. EAGAIN means RLIMIT_NPROC or the pid limit
-/// was reached.
-pub fn clone(comptime kind: CloneKind, options: CloneOptions) CloneResult {
+/// For fork_pidfd, EINVAL means Linux before 5.2. EAGAIN means RLIMIT_NPROC or
+/// the pid limit was reached.
+pub fn clone(comptime kind: CloneKind, options: CloneOptions) switch (kind) {
+    .fork_pidfd => ForkPidfdResult,
+    .fork => ForkResult,
+} {
     var pidfd: std.os.linux.fd_t = undefined;
     const flags: usize = switch (kind) {
         .fork_pidfd => std.os.linux.CLONE.PIDFD,
+        .fork => 0,
     } | if (options.exit_signal) |signal| @backingInt(signal) else 0;
     const stack = 0;
     // With CLONE_PIDFD, the kernel writes the pidfd to parent_tid.
-    const parent_tid = @intFromPtr(&pidfd);
+    const parent_tid = switch (kind) {
+        .fork_pidfd => @intFromPtr(&pidfd),
+        .fork => 0,
+    };
     const rc = switch (builtin.cpu.arch) {
         // s390x takes the stack before the flags.
         .s390x => std.os.linux.syscall5(.clone, stack, flags, parent_tid, 0, 0),
         else => std.os.linux.syscall5(.clone, flags, stack, parent_tid, 0, 0),
     };
     return switch (std.os.linux.errno(rc)) {
-        .SUCCESS => if (rc == 0)
-            .child
-        else
-            .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+        .SUCCESS => if (rc == 0) .child else switch (kind) {
+            .fork_pidfd => .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+            .fork => .{ .parent = @intCast(rc) },
+        },
         else => |e| .{ .parent_errno = e },
     };
 }
 
-pub const WaitpidMode = enum {
+pub const WaitMode = enum {
     /// Waits for the child to exit.
     block,
     /// Returns at once, with running if the child hasn't exited.
@@ -468,19 +484,19 @@ pub const WaitpidNohangResult = union(enum) {
 /// pid must be a child of this process that nothing else waits for. ECHILD
 /// means the kernel already reaped it because SIGCHLD is ignored, a
 /// disposition a process inherits across exec.
-pub fn waitpid(comptime mode: WaitpidMode, pid: std.os.linux.pid_t) switch (mode) {
+pub fn waitpid(comptime wait: WaitMode, pid: std.os.linux.pid_t) switch (wait) {
     .block => WaitpidResult,
     .nohang => WaitpidNohangResult,
 } {
     var status: i32 = undefined;
-    const flags: u32 = switch (mode) {
+    const flags: u32 = switch (wait) {
         .block => 0,
         .nohang => std.os.linux.W.NOHANG,
     };
     while (true) {
         const rc = std.os.linux.waitpid(pid, &status, flags);
         switch (std.os.linux.errno(rc)) {
-            .SUCCESS => return switch (mode) {
+            .SUCCESS => return switch (wait) {
                 .block => .{ .status = @bitCast(status) },
                 .nohang => if (rc == 0) .running else .{ .status = @bitCast(status) },
             },
@@ -513,6 +529,12 @@ pub const ProcessExit = union(enum) {
     dumped: std.os.linux.SIG,
 };
 pub const WaitidResult = union(enum) { exit: ProcessExit, errno: std.os.linux.E };
+pub const WaitidNohangResult = union(enum) {
+    exit: ProcessExit,
+    /// The child hasn't exited yet.
+    running,
+    errno: std.os.linux.E,
+};
 /// Waits for the process pidfd refers to, a child of this process, to exit.
 /// It passes __WALL, so it takes a child of any exit signal, such as one from
 /// clone3 or clone with no exit_signal. keep leaves it waitable (WNOWAIT), so
@@ -536,6 +558,51 @@ pub fn waitid(pidfd: std.os.linux.fd_t, mode: enum { keep, reap }) WaitidResult 
             else => |e| return .{ .errno = e },
         }
     }
+    const status = info.fields.common.second.sigchld.status;
+    const code: std.os.linux.CLD = @fromBackingInt(info.code);
+    return .{
+        .exit = switch (code) {
+            .EXITED => .{ .exited = @intCast(status) },
+            .KILLED => .{ .killed = @fromBackingInt(@intCast(status)) },
+            .DUMPED => .{ .dumped = @fromBackingInt(@intCast(status)) },
+            // WEXITED reports only exits, except to a tracer, which also gets
+            // CLD_TRAPPED
+            else => std.debug.panic("waitid returned code {d}", .{info.code}),
+        },
+    };
+}
+
+/// Like waitid, but takes the child's pid. pid must be a child of this process
+/// that nothing else waits for. Until the child is reaped, its pid names no
+/// other process. ECHILD means the same as for waitid. EINVAL means a kernel
+/// older than 4.7, where waitid rejects __WALL.
+pub fn waitidPid(
+    comptime wait: WaitMode,
+    pid: std.os.linux.pid_t,
+    mode: enum { keep, reap },
+) switch (wait) {
+    .block => WaitidResult,
+    .nohang => WaitidNohangResult,
+} {
+    const all = 0x40000000; // __WALL
+    const flags: u32 = all | @as(u32, switch (mode) {
+        .keep => std.os.linux.W.EXITED | std.os.linux.W.NOWAIT,
+        .reap => std.os.linux.W.EXITED,
+    }) | @as(u32, switch (wait) {
+        .block => 0,
+        .nohang => std.os.linux.W.NOHANG,
+    });
+    var info: std.os.linux.siginfo_t = undefined;
+    while (true) {
+        switch (std.os.linux.errno(std.os.linux.waitid(.PID, pid, &info, flags, null))) {
+            .SUCCESS => break,
+            .INTR => {},
+            else => |e| return .{ .errno = e },
+        }
+    }
+    // with WNOHANG, waitid returns 0 and sets si_pid to 0 for a child that
+    // hasn't exited
+    if (wait == .nohang and info.fields.common.first.piduid.pid == 0) return .running;
     const status = info.fields.common.second.sigchld.status;
     const code: std.os.linux.CLD = @fromBackingInt(info.code);
     return .{

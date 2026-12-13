@@ -2467,6 +2467,37 @@ test "pidfdOpen and waitid" {
     }
 }
 
+test "waitidPid" {
+    switch (linux.fork()) {
+        .child => std.os.linux.exit_group(3),
+        .parent => |pid| {
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 3 } };
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .keep));
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .reap));
+            const reaped: linux.WaitidResult = .{ .errno = .CHILD };
+            try std.testing.expectEqual(reaped, linux.waitidPid(.block, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("fork errno {d}", .{e}),
+    }
+
+    switch (linux.fork()) {
+        .child => while (true) linux.nanosleep(std.time.ns_per_s),
+        .parent => |pid| {
+            const running: linux.WaitidNohangResult = .running;
+            try std.testing.expectEqual(running, linux.waitidPid(.nohang, pid, .keep));
+            try expectSuccess(linux.kill(pid, .KILL));
+            const killed: linux.WaitidResult = .{ .exit = .{ .killed = .KILL } };
+            try std.testing.expectEqual(killed, linux.waitidPid(.block, pid, .keep));
+            const killed_nohang: linux.WaitidNohangResult = .{ .exit = .{ .killed = .KILL } };
+            try std.testing.expectEqual(killed_nohang, linux.waitidPid(.nohang, pid, .keep));
+            try std.testing.expectEqual(killed_nohang, linux.waitidPid(.nohang, pid, .reap));
+            const reaped: linux.WaitidNohangResult = .{ .errno = .CHILD };
+            try std.testing.expectEqual(reaped, linux.waitidPid(.nohang, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("fork errno {d}", .{e}),
+    }
+}
+
 test "clone3 fork_pidfd" {
     switch (linux.clone3(.fork_pidfd, .{ .exit_signal = .CHLD })) {
         .child => std.os.linux.exit_group(5),
@@ -2506,6 +2537,80 @@ test "clone3 fork_pidfd with no exit signal" {
             try std.testing.expectEqual(exited, linux.waitid(parent.pidfd, .reap));
         },
         .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),
+    }
+}
+
+test "clone3 fork" {
+    switch (linux.clone3(.fork, .{ .exit_signal = .CHLD })) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |pid| {
+            try std.testing.expect(pid > 0);
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),
+    }
+}
+
+test "clone3 fork with no exit signal" {
+    const ignore: std.os.linux.Sigaction = .{
+        .handler = .{ .handler = std.os.linux.SIG.IGN },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.os.linux.Sigaction = undefined;
+    try expectSuccess(std.os.linux.errno(std.os.linux.sigaction(.CHLD, &ignore, &previous)));
+    defer _ = std.os.linux.sigaction(.CHLD, &previous, null);
+    switch (linux.clone3(.fork, .{ .exit_signal = null })) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |pid| {
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .keep));
+            var status: i32 = undefined;
+            try std.testing.expectEqual(
+                std.os.linux.E.CHILD,
+                std.os.linux.errno(std.os.linux.waitpid(-1, &status, 0)),
+            );
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),
+    }
+}
+
+test "clone fork" {
+    switch (linux.clone(.fork, .{ .exit_signal = .CHLD })) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |pid| {
+            try std.testing.expect(pid > 0);
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone errno {d}", .{e}),
+    }
+}
+
+test "clone fork with no exit signal" {
+    const ignore: std.os.linux.Sigaction = .{
+        .handler = .{ .handler = std.os.linux.SIG.IGN },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.os.linux.Sigaction = undefined;
+    try expectSuccess(std.os.linux.errno(std.os.linux.sigaction(.CHLD, &ignore, &previous)));
+    defer _ = std.os.linux.sigaction(.CHLD, &previous, null);
+    switch (linux.clone(.fork, .{ .exit_signal = null })) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |pid| {
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .keep));
+            var status: i32 = undefined;
+            try std.testing.expectEqual(
+                std.os.linux.E.CHILD,
+                std.os.linux.errno(std.os.linux.waitpid(-1, &status, 0)),
+            );
+            try std.testing.expectEqual(exited, linux.waitidPid(.block, pid, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone errno {d}", .{e}),
     }
 }
 
