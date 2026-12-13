@@ -2468,13 +2468,41 @@ test "pidfdOpen and waitid" {
 }
 
 test "clone3 fork_pidfd" {
-    switch (linux.clone3(.fork_pidfd)) {
+    switch (linux.clone3(.fork_pidfd, .{ .exit_signal = .CHLD })) {
         .child => std.os.linux.exit_group(5),
         .parent => |parent| {
             defer linux.close(.pidfd, parent.pidfd);
             try std.testing.expect(testIsCloexec(parent.pidfd));
             try std.testing.expect(parent.pid > 0);
             const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitid(parent.pidfd, .reap));
+        },
+        .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),
+    }
+}
+
+test "clone3 fork_pidfd with no exit signal" {
+    const ignore: std.os.linux.Sigaction = .{
+        .handler = .{ .handler = std.os.linux.SIG.IGN },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.os.linux.Sigaction = undefined;
+    try expectSuccess(std.os.linux.errno(std.os.linux.sigaction(.CHLD, &ignore, &previous)));
+    defer _ = std.os.linux.sigaction(.CHLD, &previous, null);
+    switch (linux.clone3(.fork_pidfd, .{ .exit_signal = null })) {
+        .child => std.os.linux.exit_group(5),
+        .parent => |parent| {
+            defer linux.close(.pidfd, parent.pidfd);
+            const exited: linux.WaitidResult = .{ .exit = .{ .exited = 5 } };
+            try std.testing.expectEqual(exited, linux.waitid(parent.pidfd, .keep));
+            // with SIGCHLD ignored, the exit didn't reap the child, and
+            // waitpid(-1) skips it
+            var status: i32 = undefined;
+            try std.testing.expectEqual(
+                std.os.linux.E.CHILD,
+                std.os.linux.errno(std.os.linux.waitpid(-1, &status, 0)),
+            );
             try std.testing.expectEqual(exited, linux.waitid(parent.pidfd, .reap));
         },
         .parent_errno => |e| std.debug.panic("clone3 errno {d}", .{e}),

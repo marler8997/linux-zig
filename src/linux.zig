@@ -377,6 +377,13 @@ pub const Clone3Kind = enum {
     /// reaps the child first.
     fork_pidfd,
 };
+pub const Clone3Options = struct {
+    /// The signal the child's exit sends this process, usually CHLD. With
+    /// null it sends none: waits without __WALL or __WCLONE, such as
+    /// waitpid(-1) or the waitpid wrapper, skip the child, and SIGCHLD set to
+    /// SIG_IGN doesn't reap it. waitid on its pidfd passes __WALL.
+    exit_signal: ?std.os.linux.SIG,
+};
 pub const Clone3Result = union(enum) {
     child,
     /// The pidfd is close-on-exec.
@@ -386,7 +393,7 @@ pub const Clone3Result = union(enum) {
 /// Only fork-like kinds: the child returns from this call, so it can't be
 /// given a stack of its own or share this process's memory. Makes the raw
 /// syscall, as fork does. ENOSYS means Linux before 5.3; EAGAIN as fork.
-pub fn clone3(comptime kind: Clone3Kind) Clone3Result {
+pub fn clone3(comptime kind: Clone3Kind, options: Clone3Options) Clone3Result {
     var pidfd: std.os.linux.fd_t = undefined;
     // struct clone_args, CLONE_ARGS_SIZE_VER0
     const args = extern struct {
@@ -405,7 +412,7 @@ pub fn clone3(comptime kind: Clone3Kind) Clone3Result {
         .pidfd = @intFromPtr(&pidfd),
         .child_tid = 0,
         .parent_tid = 0,
-        .exit_signal = @backingInt(std.os.linux.SIG.CHLD),
+        .exit_signal = if (options.exit_signal) |signal| @backingInt(signal) else 0,
         .stack = 0,
         .stack_size = 0,
         .tls = 0,
@@ -482,17 +489,20 @@ pub const ProcessExit = union(enum) {
 };
 pub const WaitidResult = union(enum) { exit: ProcessExit, errno: std.os.linux.E };
 /// Waits for the process pidfd refers to, a child of this process, to exit.
-/// keep leaves it waitable (WNOWAIT), so a later call returns the same exit;
-/// reap doesn't. The caller must not be tracing the child with ptrace: a tracer
-/// is also woken when the child stops, which panics here. ECHILD means it isn't
-/// a child of this process, it was already reaped, or the kernel reaped it
-/// because SIGCHLD is ignored. EINVAL means a kernel older than 5.4, which
-/// can't wait on a pidfd.
+/// It passes __WALL, so it takes a child of any exit signal, such as one from
+/// clone3 with no exit_signal. keep leaves it waitable (WNOWAIT), so
+/// a later call returns the same exit; reap doesn't. The caller must not be
+/// tracing the child with ptrace: a tracer is also woken when the child stops,
+/// which panics here. ECHILD means it isn't a child of this process, it was
+/// already reaped, or it exits with SIGCHLD and the kernel reaped it because
+/// SIGCHLD is ignored. EINVAL means a kernel older than 5.4, which can't wait
+/// on a pidfd.
 pub fn waitid(pidfd: std.os.linux.fd_t, mode: enum { keep, reap }) WaitidResult {
-    const flags: u32 = switch (mode) {
+    const all = 0x40000000; // __WALL
+    const flags: u32 = all | @as(u32, switch (mode) {
         .keep => std.os.linux.W.EXITED | std.os.linux.W.NOWAIT,
         .reap => std.os.linux.W.EXITED,
-    };
+    });
     var info: std.os.linux.siginfo_t = undefined;
     while (true) {
         switch (std.os.linux.errno(std.os.linux.waitid(.PIDFD, pidfd, &info, flags, null))) {
