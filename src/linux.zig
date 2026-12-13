@@ -371,29 +371,30 @@ pub fn fork() ForkResult {
     };
 }
 
-pub const Clone3Kind = enum {
+pub const CloneKind = enum {
     /// fork, with a pidfd of the child made with it (CLONE_PIDFD), where
     /// pidfd_open after fork can open the pid of another process if something
     /// reaps the child first.
     fork_pidfd,
 };
-pub const Clone3Options = struct {
+pub const CloneOptions = struct {
     /// The signal the child's exit sends this process, usually CHLD. With
     /// null it sends none: waits without __WALL or __WCLONE, such as
     /// waitpid(-1) or the waitpid wrapper, skip the child, and SIGCHLD set to
-    /// SIG_IGN doesn't reap it. waitid on its pidfd passes __WALL.
+    /// SIG_IGN doesn't reap it. waitid on its pidfd passes __WALL. execve
+    /// sets the exit signal back to SIGCHLD, so null holds only until the
+    /// child execs.
     exit_signal: ?std.os.linux.SIG,
 };
-pub const Clone3Result = union(enum) {
+pub const CloneResult = union(enum) {
     child,
     /// The pidfd is close-on-exec.
     parent: struct { pid: std.os.linux.pid_t, pidfd: std.os.linux.fd_t },
     parent_errno: std.os.linux.E,
 };
-/// Only fork-like kinds: the child returns from this call, so it can't be
-/// given a stack of its own or share this process's memory. Makes the raw
-/// syscall, as fork does. ENOSYS means Linux before 5.3; EAGAIN as fork.
-pub fn clone3(comptime kind: Clone3Kind, options: Clone3Options) Clone3Result {
+/// ENOSYS means Linux before 5.3. EAGAIN means RLIMIT_NPROC or the pid limit
+/// was reached.
+pub fn clone3(comptime kind: CloneKind, options: CloneOptions) CloneResult {
     var pidfd: std.os.linux.fd_t = undefined;
     // struct clone_args, CLONE_ARGS_SIZE_VER0
     const args = extern struct {
@@ -418,6 +419,30 @@ pub fn clone3(comptime kind: Clone3Kind, options: Clone3Options) Clone3Result {
         .tls = 0,
     };
     const rc = std.os.linux.syscall2(.clone3, @intFromPtr(&args), @sizeOf(@TypeOf(args)));
+    return switch (std.os.linux.errno(rc)) {
+        .SUCCESS => if (rc == 0)
+            .child
+        else
+            .{ .parent = .{ .pid = @intCast(rc), .pidfd = pidfd } },
+        else => |e| .{ .parent_errno = e },
+    };
+}
+
+/// EINVAL means Linux before 5.2. EAGAIN means RLIMIT_NPROC or the pid limit
+/// was reached.
+pub fn clone(comptime kind: CloneKind, options: CloneOptions) CloneResult {
+    var pidfd: std.os.linux.fd_t = undefined;
+    const flags: usize = switch (kind) {
+        .fork_pidfd => std.os.linux.CLONE.PIDFD,
+    } | if (options.exit_signal) |signal| @backingInt(signal) else 0;
+    const stack = 0;
+    // With CLONE_PIDFD, the kernel writes the pidfd to parent_tid.
+    const parent_tid = @intFromPtr(&pidfd);
+    const rc = switch (builtin.cpu.arch) {
+        // s390x takes the stack before the flags.
+        .s390x => std.os.linux.syscall5(.clone, stack, flags, parent_tid, 0, 0),
+        else => std.os.linux.syscall5(.clone, flags, stack, parent_tid, 0, 0),
+    };
     return switch (std.os.linux.errno(rc)) {
         .SUCCESS => if (rc == 0)
             .child
@@ -490,7 +515,7 @@ pub const ProcessExit = union(enum) {
 pub const WaitidResult = union(enum) { exit: ProcessExit, errno: std.os.linux.E };
 /// Waits for the process pidfd refers to, a child of this process, to exit.
 /// It passes __WALL, so it takes a child of any exit signal, such as one from
-/// clone3 with no exit_signal. keep leaves it waitable (WNOWAIT), so
+/// clone3 or clone with no exit_signal. keep leaves it waitable (WNOWAIT), so
 /// a later call returns the same exit; reap doesn't. The caller must not be
 /// tracing the child with ptrace: a tracer is also woken when the child stops,
 /// which panics here. ECHILD means it isn't a child of this process, it was
@@ -1923,4 +1948,5 @@ pub fn tkill(tid: std.os.linux.pid_t, sig: std.os.linux.SIG) std.os.linux.E {
     };
 }
 
+const builtin = @import("builtin");
 const std = @import("std");
